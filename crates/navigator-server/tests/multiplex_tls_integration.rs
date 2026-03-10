@@ -396,6 +396,7 @@ async fn serves_grpc_and_http_over_tls_on_same_port() {
         &temp.path().join("server-cert.pem"),
         &temp.path().join("server-key.pem"),
         &temp.path().join("ca.pem"),
+        false,
     )
     .unwrap();
 
@@ -434,6 +435,7 @@ async fn mtls_valid_client_cert_accepted() {
         &temp.path().join("server-cert.pem"),
         &temp.path().join("server-key.pem"),
         &temp.path().join("ca.pem"),
+        false,
     )
     .unwrap();
 
@@ -461,6 +463,7 @@ async fn mtls_no_client_cert_rejected() {
         &temp.path().join("server-cert.pem"),
         &temp.path().join("server-key.pem"),
         &temp.path().join("ca.pem"),
+        false,
     )
     .unwrap();
 
@@ -500,6 +503,7 @@ async fn mtls_wrong_ca_client_cert_rejected() {
         &temp.path().join("server-cert.pem"),
         &temp.path().join("server-key.pem"),
         &temp.path().join("ca.pem"),
+        false,
     )
     .unwrap();
 
