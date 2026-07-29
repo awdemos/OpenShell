@@ -550,6 +550,15 @@ impl LifecycleExtensionRegistry {
             .collect()
     }
 
+    #[tracing::instrument(
+        name = "vm.configure_launch",
+        skip_all,
+        fields(
+            otel.name = "vm.configure_launch",
+            otel.status_code = tracing::field::Empty,
+            sandbox.id = %sandbox.id,
+        )
+    )]
     pub async fn configure_launch(
         &self,
         sandbox: &Sandbox,
@@ -588,6 +597,15 @@ impl LifecycleExtensionRegistry {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "vm.before_launch",
+        skip_all,
+        fields(
+            otel.name = "vm.before_launch",
+            otel.status_code = tracing::field::Empty,
+            sandbox.id = %sandbox.id,
+        )
+    )]
     pub async fn before_launch(
         &self,
         sandbox: &Sandbox,

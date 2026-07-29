@@ -13,6 +13,7 @@ pub use openshell_driver_podman::PodmanComputeConfig;
 pub use vm::VmComputeConfig;
 
 use crate::grpc::policy::SANDBOX_SETTINGS_OBJECT_TYPE;
+use crate::otel_tracing::TraceContextInterceptor;
 use crate::persistence::{
     DRAFT_CHUNK_OBJECT_TYPE, ObjectId, ObjectName, ObjectRecord, ObjectType, POLICY_OBJECT_TYPE,
     Store, WriteCondition,
@@ -364,16 +365,22 @@ impl AcquiredRemoteDriverEndpoint {
 
 #[derive(Debug, Clone)]
 struct RemoteComputeDriver {
-    channel: Channel,
+    client: RemoteComputeDriverClient,
 }
+
+type RemoteComputeDriverClient = ComputeDriverClient<
+    tonic::service::interceptor::InterceptedService<Channel, TraceContextInterceptor>,
+>;
 
 impl RemoteComputeDriver {
     fn new(channel: Channel) -> Self {
-        Self { channel }
+        Self {
+            client: ComputeDriverClient::with_interceptor(channel, TraceContextInterceptor),
+        }
     }
 
-    fn client(&self) -> ComputeDriverClient<Channel> {
-        ComputeDriverClient::new(self.channel.clone())
+    fn client(&self) -> RemoteComputeDriverClient {
+        self.client.clone()
     }
 }
 
@@ -6665,6 +6672,134 @@ mod tests {
 
         let initialization = traced.span_with("driver.initialize", "driver.name", "test-driver");
         test_exporter::assert_is_root(&initialization);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn remote_compute_driver_interceptor_propagates_every_rpc() {
+        use crate::otel_tracing::test_collector;
+        use crate::test_support::FakeComputeDriver;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("compute-driver.sock");
+        let driver = FakeComputeDriver::new();
+        let _server = driver.serve_uds(&socket_path).unwrap();
+        let endpoint = connect_remote_compute_driver("external-test", &socket_path)
+            .await
+            .unwrap();
+        let remote = RemoteComputeDriver::new(endpoint.channel);
+        let sandbox = DriverSandbox {
+            id: "sb-trace".to_string(),
+            name: "trace-sandbox".to_string(),
+            ..Default::default()
+        };
+
+        let traced = test_collector::install_traced();
+        async {
+            remote
+                .get_capabilities(Request::new(GetCapabilitiesRequest {}))
+                .await
+                .unwrap();
+            remote
+                .validate_sandbox_create(Request::new(ValidateSandboxCreateRequest {
+                    sandbox: Some(sandbox.clone()),
+                }))
+                .await
+                .unwrap();
+            remote
+                .create_sandbox(Request::new(CreateSandboxRequest {
+                    sandbox: Some(sandbox.clone()),
+                }))
+                .await
+                .unwrap();
+            remote
+                .get_sandbox(Request::new(GetSandboxRequest {
+                    sandbox_id: sandbox.id.clone(),
+                    sandbox_name: String::new(),
+                }))
+                .await
+                .unwrap();
+            remote
+                .list_sandboxes(Request::new(ListSandboxesRequest {}))
+                .await
+                .unwrap();
+            remote
+                .stop_sandbox(Request::new(StopSandboxRequest {
+                    sandbox_id: sandbox.id.clone(),
+                    sandbox_name: String::new(),
+                }))
+                .await
+                .unwrap();
+            remote
+                .watch_sandboxes(Request::new(WatchSandboxesRequest {}))
+                .await
+                .unwrap();
+            remote
+                .delete_sandbox(Request::new(DeleteSandboxRequest {
+                    sandbox_id: sandbox.id,
+                    sandbox_name: String::new(),
+                }))
+                .await
+                .unwrap();
+        }
+        .instrument(tracing::info_span!("request"))
+        .await;
+
+        let request_spans = traced.spans_named("request");
+        assert_eq!(request_spans.len(), 1, "one request span should finish");
+        let trace_id = request_spans[0].span_context.trace_id().to_string();
+        let traceparents = driver.traceparents();
+        assert_eq!(
+            traceparents.len(),
+            8,
+            "the client interceptor should cover every RPC"
+        );
+        assert!(
+            traceparents
+                .iter()
+                .all(|traceparent| traceparent.contains(&trace_id)),
+            "every RPC should carry the active trace ID; got {traceparents:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn remote_compute_driver_initialization_parents_the_capability_probe() {
+        use crate::otel_tracing::test_collector;
+        use crate::test_support::FakeComputeDriver;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("compute-driver.sock");
+        let driver = FakeComputeDriver::new();
+        let _server = driver.serve_uds(&socket_path).unwrap();
+        let endpoint = connect_remote_compute_driver("external-test", &socket_path)
+            .await
+            .unwrap();
+        let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
+
+        let traced = test_collector::install_traced();
+        ComputeRuntime::new_remote_driver(
+            endpoint,
+            store,
+            SandboxIndex::new(),
+            SandboxWatchBus::new(),
+            TracingLogBus::new(),
+            Arc::new(SupervisorSessionRegistry::new()),
+        )
+        .await
+        .unwrap();
+
+        let initialization = traced.span_with("driver.initialize", "driver.name", "external-test");
+        let trace_id = initialization.span_context.trace_id().to_string();
+        assert_eq!(
+            driver.traceparents().len(),
+            1,
+            "the capability probe should carry initialization trace context"
+        );
+        assert!(
+            driver.traceparents()[0].contains(&trace_id),
+            "the capability probe should be part of the initialization trace"
+        );
     }
 
     #[tokio::test]

@@ -23,10 +23,13 @@
 
 pub use openshell_otel::SetupError;
 use openshell_otel::{OtlpTraceConfig, ServiceName};
+use opentelemetry::propagation::{Injector, TextMapPropagator};
 #[cfg(test)]
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::Subscriber;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::registry::LookupSpan;
 
 use crate::config_file::OtlpConfig;
@@ -36,6 +39,36 @@ const DEFAULT_SERVICE_NAME: &str = "openshell-gateway";
 
 /// Instrumentation scope recorded on spans this gateway emits.
 const INSTRUMENTATION_SCOPE: &str = "openshell-gateway";
+
+/// Inject the active trace context into an outbound tonic request.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceContextInterceptor;
+
+impl tonic::service::Interceptor for TraceContextInterceptor {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        let context = tracing::Span::current().context();
+        TraceContextPropagator::new()
+            .inject_context(&context, &mut MetadataInjector(request.metadata_mut()));
+        Ok(request)
+    }
+}
+
+struct MetadataInjector<'a>(&'a mut tonic::metadata::MetadataMap);
+
+impl Injector for MetadataInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        let Ok(key) = key.parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>() else {
+            return;
+        };
+        let Ok(value) = value.parse() else {
+            return;
+        };
+        self.0.insert(key, value);
+    }
+}
 
 fn trace_config(cfg: &OtlpConfig) -> OtlpTraceConfig<'_> {
     let service_name = cfg
