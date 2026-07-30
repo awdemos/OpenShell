@@ -142,6 +142,7 @@ pub(crate) fn prepare_child_sandbox(
 
 const SUPERVISOR_ONLY_ENV_VARS: &[&str] = &[
     openshell_core::sandbox_env::OCI_IMAGE_USER,
+    openshell_core::sandbox_env::OCI_WORKSPACE_IDENTITY,
     openshell_core::sandbox_env::SANDBOX_UID,
     openshell_core::sandbox_env::SANDBOX_GID,
     openshell_core::sandbox_env::SANDBOX_TOKEN,
@@ -1329,6 +1330,101 @@ pub fn validate_oci_workspace(
     Ok(())
 }
 
+/// Drop a one-shot workspace probe to the completed sandbox identity, validate
+/// using the kernel's real path-access checks, and return a normalized identity
+/// attestation for the final supervisor.
+#[cfg(unix)]
+pub fn validate_oci_workspace_as_process_identity(
+    policy: &SandboxPolicy,
+    resolved_identity: ResolvedProcessIdentity,
+    workdir: &Path,
+) -> Result<String> {
+    validate_sandbox_user_with_identity(policy, resolved_identity)?;
+    validate_sandbox_group_with_identity(policy, resolved_identity)?;
+    let (uid, gid, mut supplementary_gids) =
+        resolve_filesystem_identity(policy, resolved_identity)?;
+    let uid = uid.ok_or_else(|| miette::miette!("workspace probe UID is unresolved"))?;
+    let gid = gid.ok_or_else(|| miette::miette!("workspace probe GID is unresolved"))?;
+    supplementary_gids.sort_unstable_by_key(|group| group.as_raw());
+    supplementary_gids.dedup();
+
+    if nix::unistd::geteuid().is_root() {
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "haiku",
+            target_os = "redox"
+        )))]
+        nix::unistd::setgroups(&supplementary_gids).into_diagnostic()?;
+        nix::unistd::setgid(gid).into_diagnostic()?;
+        nix::unistd::setuid(uid).into_diagnostic()?;
+    }
+
+    let effective_identity = (nix::unistd::geteuid(), nix::unistd::getegid());
+    if effective_identity != (uid, gid) {
+        return Err(miette::miette!(
+            "workspace probe privilege drop failed: expected {uid}:{gid}, got {}:{}",
+            effective_identity.0,
+            effective_identity.1
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    validate_oci_workspace_as_effective_identity(workdir)?;
+    #[cfg(not(target_os = "linux"))]
+    validate_oci_workspace(
+        workdir,
+        Some(effective_identity.0),
+        Some(effective_identity.1),
+        &supplementary_gids,
+    )?;
+    Ok(workspace_identity_attestation(
+        Some(uid),
+        Some(gid),
+        &supplementary_gids,
+    ))
+}
+
+/// Normalize a completed process identity for comparison with the immutable
+/// image probe.
+#[cfg(unix)]
+pub fn workspace_identity_attestation(
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    supplementary_gids: &[Gid],
+) -> String {
+    let mut groups = supplementary_gids
+        .iter()
+        .map(|group| group.as_raw())
+        .collect::<Vec<_>>();
+    groups.sort_unstable();
+    groups.dedup();
+    format!(
+        "{}:{}:{}",
+        uid.map_or_else(String::new, |value| value.as_raw().to_string()),
+        gid.map_or_else(String::new, |value| value.as_raw().to_string()),
+        groups
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+/// Resolve and normalize the completed policy/driver identity without changing
+/// process credentials.
+#[cfg(unix)]
+pub fn resolved_workspace_identity_attestation(
+    policy: &SandboxPolicy,
+    resolved_identity: ResolvedProcessIdentity,
+) -> Result<String> {
+    let (uid, gid, supplementary_gids) = resolve_filesystem_identity(policy, resolved_identity)?;
+    Ok(workspace_identity_attestation(
+        uid,
+        gid,
+        &supplementary_gids,
+    ))
+}
+
 #[cfg(unix)]
 fn validate_workspace_component(
     path: &Path,
@@ -1377,6 +1473,105 @@ fn validate_workspace_component(
         ));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_oci_workspace_as_effective_identity(root: &Path) -> Result<()> {
+    use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags};
+
+    let components = validated_workspace_components(root, false)?;
+    let open_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current_path = PathBuf::from("/");
+    let mut current_fd = rustix::fs::open("/", open_flags, Mode::empty()).into_diagnostic()?;
+    reject_special_workspace_filesystem_fd(&current_fd, &current_path)?;
+    rustix::fs::accessat(
+        &current_fd,
+        ".",
+        Access::EXEC_OK,
+        AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|error| {
+        miette::miette!(
+            "workspace path component '{}' is not traversable by the sandbox identity in the image: {error}",
+            current_path.display()
+        )
+    })?;
+
+    let last_component = components.len().saturating_sub(1);
+
+    for (index, component) in components.into_iter().enumerate() {
+        current_path.push(&component);
+        let stat = rustix::fs::statat(&current_fd, &component, AtFlags::SYMLINK_NOFOLLOW).map_err(
+            |error| {
+                if error == rustix::io::Errno::NOENT {
+                    miette::miette!(
+                        "image workspace path component '{}' does not exist",
+                        current_path.display()
+                    )
+                } else {
+                    miette::miette!(
+                        "failed to inspect image workspace path component '{}': {error}",
+                        current_path.display()
+                    )
+                }
+            },
+        )?;
+        let file_type = FileType::from_raw_mode(stat.st_mode);
+        if file_type.is_symlink() {
+            return Err(miette::miette!(
+                "workspace path component '{}' is a symlink — refusing to follow it",
+                current_path.display()
+            ));
+        }
+        if !file_type.is_dir() {
+            return Err(miette::miette!(
+                "workspace path component '{}' is not a directory",
+                current_path.display()
+            ));
+        }
+
+        let is_workspace = index == last_component;
+        let access = if is_workspace {
+            Access::WRITE_OK | Access::EXEC_OK
+        } else {
+            Access::EXEC_OK
+        };
+        rustix::fs::accessat(
+            &current_fd,
+            &component,
+            access,
+            AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| {
+            let requirement = if is_workspace {
+                "writable and traversable"
+            } else {
+                "traversable"
+            };
+            miette::miette!(
+                "workspace path component '{}' is not {requirement} by the sandbox identity in the image: {error}",
+                current_path.display()
+            )
+        })?;
+
+        current_fd = rustix::fs::openat(&current_fd, &component, open_flags, Mode::empty())
+            .map_err(|error| {
+                miette::miette!(
+                    "failed to open image workspace path component '{}': {error}",
+                    current_path.display()
+                )
+            })?;
+        reject_special_workspace_filesystem_fd(&current_fd, &current_path)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn reject_special_workspace_filesystem_fd(fd: &impl std::os::fd::AsFd, path: &Path) -> Result<()> {
+    let fs = rustix::fs::fstatfs(fd).into_diagnostic()?;
+    #[allow(clippy::cast_sign_loss)]
+    reject_special_workspace_filesystem_type(path, fs.f_type as u64)
 }
 
 #[cfg(target_os = "linux")]
@@ -1678,17 +1873,20 @@ pub fn prepare_filesystem_with_identity(
 
     let (uid, gid, supplementary_gids) = resolve_filesystem_identity(policy, resolved_identity)?;
 
-    // Docker owns workspace resolution and must make the selected root usable
-    // by the final effective identity, including when both policy identity
-    // fields were explicit. Validate it before processing any user-authored
-    // read-write paths so an unsafe image path fails first. Other drivers
-    // retain their preparation.
+    // Docker and Podman own workspace resolution and must make the selected
+    // root usable by the final effective identity, including when both policy
+    // identity fields were explicit. Validate it before processing any
+    // user-authored read-write paths so an unsafe image path fails first.
+    // Other drivers retain their preparation.
     if prepare_workspace {
         let workspace = workdir.ok_or_else(|| {
             miette::miette!("local container driver did not supply a workspace workdir")
         })?;
         let workspace = Path::new(workspace);
-        if workspace == Path::new(openshell_core::driver_mounts::DEFAULT_WORKSPACE_ROOT) {
+        if workspace == Path::new(openshell_core::driver_mounts::DEFAULT_WORKSPACE_ROOT)
+            || std::env::var_os(openshell_core::sandbox_env::OCI_WORKSPACE_IDENTITY)
+                .is_some_and(|value| !value.is_empty())
+        {
             info!(path = %workspace.display(), ?uid, ?gid, "Preparing managed workspace");
             prepare_oci_workspace(workspace, uid, gid, &supplementary_gids)?;
         } else {
@@ -1711,8 +1909,8 @@ pub fn prepare_filesystem_with_identity(
     }
 
     // Retain the existing Kubernetes/OpenShift behavior for driver-injected
-    // numeric identities. Docker clears this variable and does not receive
-    // identity-specific workspace preparation.
+    // numeric identities. Docker and Podman clear this variable and do not
+    // receive identity-specific workspace preparation.
     if std::env::var(openshell_core::sandbox_env::SANDBOX_UID).is_ok_and(|uid| !uid.is_empty()) {
         let sandbox_home = Path::new("/sandbox");
         if sandbox_home.exists() {
@@ -2854,6 +3052,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn workspace_identity_attestation_sorts_and_deduplicates_groups() {
+        assert_eq!(
+            workspace_identity_attestation(
+                Some(Uid::from_raw(1000)),
+                Some(Gid::from_raw(1001)),
+                &[
+                    Gid::from_raw(1003),
+                    Gid::from_raw(1002),
+                    Gid::from_raw(1003),
+                ],
+            ),
+            "1000:1001:1002,1003"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn validate_oci_workspace_rejects_unwritable_directory() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
@@ -2886,6 +3101,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("does not exist"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn effective_identity_validation_uses_kernel_access_checks() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let root = dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        validate_oci_workspace_as_effective_identity(&root)
+            .expect("current identity can write and enter its directory");
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let error = validate_oci_workspace_as_effective_identity(&root).unwrap_err();
+        assert!(error.to_string().contains("not writable and traversable"));
     }
 
     #[cfg(unix)]

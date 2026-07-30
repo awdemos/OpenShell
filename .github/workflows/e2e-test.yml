@@ -137,8 +137,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Ubuntu 24.04 matches the environment reported in #2069 and ships
-          # Podman 4.x. The probe records whether AppArmor blocks the drop.
+          # Ubuntu 24.04 matches the AppArmor environment reported in #2069.
+          # GitHub's runner image now supplies the supported Podman 5.x line.
           - runner: ubuntu-24.04
             podman_major: "4"
             podman_package_version: "4.9.3+ds1-1ubuntu0.2"
